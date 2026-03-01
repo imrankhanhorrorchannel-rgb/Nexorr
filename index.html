@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en" class="min-h-screen">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nexor</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+</head>
+<body class="min-h-screen bg-gray-100 dark:bg-gray-900 transition-colors">
+
+<!-- LOADER -->
+<div id="loading" class="fixed inset-0 flex items-center justify-center bg-gray-100 dark:bg-gray-900 z-50 text-xl font-semibold">
+  Loading Nexor...
+</div>
+
+<div id="app" class="hidden min-h-screen flex">
+
+  <!-- SIDEBAR -->
+  <aside id="sidebar" class="fixed md:static z-40 inset-y-0 left-0 w-72 bg-white dark:bg-gray-800 border-r dark:border-gray-700 transform -translate-x-full md:translate-x-0 transition-transform flex flex-col">
+    <div class="p-4 border-b dark:border-gray-700 flex justify-between items-center">
+      <h1 id="logo" class="text-xl font-bold cursor-pointer select-none">Nexor</h1>
+      <button id="closeSidebar" class="md:hidden">✕</button>
+    </div>
+    <button id="newChat" class="m-4 px-4 py-2 bg-blue-600 text-white rounded">+ New Chat</button>
+    <div id="chatList" class="flex-1 overflow-y-auto px-2 pb-4"></div>
+  </aside>
+
+  <!-- MAIN -->
+  <div class="flex-1 flex flex-col min-h-screen">
+
+    <header class="p-3 border-b dark:border-gray-700 flex justify-between items-center bg-white dark:bg-gray-800">
+      <button id="openSidebar" class="md:hidden">☰</button>
+      <div class="flex items-center gap-3">
+        <button id="themeToggle">🌓</button>
+      </div>
+    </header>
+
+    <main id="chatArea" class="flex-1 overflow-y-auto p-4 space-y-4"></main>
+
+    <div class="border-t dark:border-gray-700 p-3 bg-white dark:bg-gray-800">
+      <div class="flex gap-2">
+        <textarea id="userInput" rows="1" class="flex-1 resize-none border rounded p-2 dark:bg-gray-700 dark:text-white" placeholder="Type your message..."></textarea>
+        <button id="sendBtn" class="px-4 bg-blue-600 text-white rounded">Send</button>
+        <button id="stopBtn" class="hidden px-4 bg-red-600 text-white rounded">Stop</button>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<!-- ADMIN MODAL -->
+<div id="adminModal" class="hidden fixed inset-0 bg-black/50 z-50 flex items-center justify-center">
+  <div class="bg-white dark:bg-gray-800 p-6 rounded w-full max-w-lg max-h-[90vh] overflow-y-auto">
+    <h2 class="text-lg font-bold mb-4">Admin Login</h2>
+    <input type="password" id="adminPassword" class="w-full border p-2 rounded mb-2 dark:bg-gray-700 dark:text-white" placeholder="Enter Password"/>
+    <p id="adminError" class="text-red-500 text-sm mb-2"></p>
+    <button id="adminLogin" class="px-4 py-2 bg-blue-600 text-white rounded">Login</button>
+    <button onclick="closeAdmin()" class="ml-2 px-4 py-2 bg-gray-400 text-white rounded">Close</button>
+  </div>
+</div>
+
+<!-- ADMIN PANEL -->
+<div id="adminPanel" class="hidden fixed inset-0 bg-black/60 z-50 overflow-y-auto">
+  <div class="bg-white dark:bg-gray-900 min-h-screen p-6">
+    <h2 class="text-2xl font-bold mb-4">Nexor Admin Panel</h2>
+    <div id="adminContent" class="space-y-6"></div>
+    <button onclick="logoutAdmin()" class="mt-6 px-4 py-2 bg-red-600 text-white rounded">Logout</button>
+  </div>
+</div>
+
+<script>
+(function(){
+
+const DEFAULT_MODEL = "deepseek/deepseek-r1:free";
+const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+const ADMIN_PASSWORD = "Nexor:-8249883877";
+
+let abortController = null;
+let logoClicks = [];
+let state = loadState();
+
+function defaultState(){
+  return {
+    theme:"light",
+    apiKeys:["","","","",""],
+    models:[DEFAULT_MODEL,DEFAULT_MODEL,DEFAULT_MODEL,DEFAULT_MODEL,DEFAULT_MODEL],
+    temperature:[0.7,0.7,0.7,0.7,0.7],
+    apiEnabled:[true,false,false,false,false],
+    fusionEnabled:false,
+    fusionStrategy:"smart",
+    chats:[],
+    activeChatId:null,
+    admin:{
+      passwordHash:"",
+      failedAttempts:0,
+      lockUntil:0,
+      sessionActive:false,
+      sessionExpiry:0
+    }
+  }
+}
+
+function loadState(){
+  try{
+    let s = JSON.parse(localStorage.getItem("nexorState")||"null");
+    if(!s) s = defaultState();
+    if(!s.admin.passwordHash){
+      crypto.subtle.digest("SHA-256", new TextEncoder().encode(ADMIN_PASSWORD))
+      .then(buf=>{
+        s.admin.passwordHash = Array.from(new Uint8Array(buf)).map(b=>b.toString(16).padStart(2,"0")).join("");
+        saveState(s);
+      });
+    }
+    return s;
+  }catch(e){ return defaultState(); }
+}
+
+function saveState(s){ localStorage.setItem("nexorState",JSON.stringify(s||state)); }
+
+function init(){
+  applyTheme();
+  renderChats();
+  if(!state.activeChatId) createNewChat();
+  document.getElementById("app").classList.remove("hidden");
+  document.getElementById("loading").style.display="none";
+}
+init();
+
+/* THEME */
+function applyTheme(){
+  if(state.theme==="dark") document.documentElement.classList.add("dark");
+  else document.documentElement.classList.remove("dark");
+}
+document.getElementById("themeToggle").onclick=function(){
+  state.theme=state.theme==="dark"?"light":"dark";
+  applyTheme(); saveState();
+}
+
+/* CHAT SYSTEM */
+function createNewChat(){
+  const id="chat_"+Date.now();
+  state.chats.push({id,title:"New Chat",messages:[]});
+  state.activeChatId=id;
+  saveState(); renderChats(); renderMessages();
+}
+document.getElementById("newChat").onclick=createNewChat;
+
+function renderChats(){
+  const list=document.getElementById("chatList");
+  list.innerHTML="";
+  state.chats.forEach(chat=>{
+    const div=document.createElement("div");
+    div.className="p-2 rounded hover:bg-gray-200 dark:hover:bg-gray-700 cursor-pointer flex justify-between";
+    div.textContent=chat.title;
+    div.onclick=()=>{state.activeChatId=chat.id;saveState();renderMessages();}
+    list.appendChild(div);
+  });
+}
+
+function renderMessages(){
+  const area=document.getElementById("chatArea");
+  area.innerHTML="";
+  const chat=state.chats.find(c=>c.id===state.activeChatId);
+  if(!chat) return;
+  chat.messages.forEach(m=>{
+    const wrap=document.createElement("div");
+    wrap.className="flex "+(m.role==="user"?"justify-end":"justify-start");
+    const bubble=document.createElement("div");
+    bubble.className="max-w-[80%] p-3 rounded "+(m.role==="user"?"bg-blue-600 text-white":"bg-gray-200 dark:bg-gray-700 dark:text-white");
+    bubble.innerHTML=marked.parse(m.content||"");
+    wrap.appendChild(bubble);
+    area.appendChild(wrap);
+  });
+  area.scrollTop=area.scrollHeight;
+}
+
+function addMessage(role,content){
+  const chat=state.chats.find(c=>c.id===state.activeChatId);
+  if(!chat) return;
+  chat.messages.push({role,content});
+  saveState(); renderMessages();
+}
+
+/* SEND */
+document.getElementById("sendBtn").onclick=sendMessage;
+document.getElementById("userInput").addEventListener("keydown",e=>{
+  if(e.key==="Enter"&&!e.shiftKey){ e.preventDefault(); sendMessage(); }
+});
+
+async function sendMessage(){
+  const input=document.getElementById("userInput");
+  const text=input.value.trim();
+  if(!text) return;
+  input.value="";
+  addMessage("user",text);
+  document.getElementById("sendBtn").classList.add("hidden");
+  document.getElementById("stopBtn").classList.remove("hidden");
+
+  if(state.fusionEnabled) await fusionRequest(text);
+  else await singleRequest(text);
+
+  document.getElementById("sendBtn").classList.remove("hidden");
+  document.getElementById("stopBtn").classList.add("hidden");
+}
+
+async function singleRequest(text){
+  const idx=state.apiEnabled.findIndex((v,i)=>v&&state.apiKeys[i]);
+  if(idx===-1){ addMessage("assistant","No API configured."); return; }
+
+  abortController=new AbortController();
+  document.getElementById("stopBtn").onclick=()=>abortController.abort();
+
+  addMessage("assistant","");
+  const chat=state.chats.find(c=>c.id===state.activeChatId);
+  const msg=chat.messages[chat.messages.length-1];
+
+  try{
+    const res=await fetch(OPENROUTER_URL,{
+      method:"POST",
+      headers:{
+        "Content-Type":"application/json",
+        "Authorization":"Bearer "+state.apiKeys[idx]
+      },
+      body:JSON.stringify({
+        model:state.models[idx]||DEFAULT_MODEL,
+        messages:chat.messages.map(m=>({role:m.role,content:m.content})),
+        temperature:state.temperature[idx]||0.7,
+        stream:true
+      }),
+      signal:abortController.signal
+    });
+
+    const reader=res.body.getReader();
+    const decoder=new TextDecoder();
+    let done=false;
+    while(!done){
+      const {value,done:doneReading}=await reader.read();
+      done=doneReading;
+      const chunk=decoder.decode(value||new Uint8Array(),{stream:true});
+      chunk.split("\n").forEach(line=>{
+        if(line.startsWith("data: ")){
+          const data=line.replace("data: ","").trim();
+          if(data==="[DONE]") return;
+          try{
+            const json=JSON.parse(data);
+            const content=json.choices?.[0]?.delta?.content;
+            if(content){ msg.content+=content; renderMessages(); }
+          }catch{}
+        }
+      });
+    }
+  }catch(e){ msg.content+="\n\nError."; renderMessages(); }
+}
+
+async function fusionRequest(text){
+  const enabled=state.apiEnabled.map((v,i)=>v&&state.apiKeys[i]?i:null).filter(v=>v!==null);
+  if(!enabled.length){ addMessage("assistant","No APIs enabled."); return; }
+  const chat=state.chats.find(c=>c.id===state.activeChatId);
+  const responses=[];
+  await Promise.all(enabled.map(async idx=>{
+    try{
+      const res=await fetch(OPENROUTER_URL,{
+        method:"POST",
+        headers:{
+          "Content-Type":"application/json",
+          "Authorization":"Bearer "+state.apiKeys[idx]
+        },
+        body:JSON.stringify({
+          model:state.models[idx]||DEFAULT_MODEL,
+          messages:chat.messages.map(m=>({role:m.role,content:m.content})),
+          temperature:state.temperature[idx]||0.7
+        })
+      });
+      const json=await res.json();
+      const content=json.choices?.[0]?.message?.content;
+      if(content) responses.push(content);
+    }catch{}
+  }));
+  if(!responses.length){ addMessage("assistant","All APIs failed."); return; }
+  let finalAnswer="";
+  if(state.fusionStrategy==="smart"){
+    finalAnswer=[...new Set(responses.join("\n\n").split("\n"))].join("\n");
+  }else{
+    finalAnswer=responses.join("\n\n");
+  }
+  addMessage("assistant",finalAnswer);
+}
+
+/* ADMIN ACCESS */
+document.addEventListener("keydown",e=>{
+  if(e.ctrlKey&&e.shiftKey&&e.key==="A") openAdmin();
+});
+if(location.hash==="#nexor-admin") openAdmin();
+
+document.getElementById("logo").onclick=function(){
+  logoClicks.push(Date.now());
+  logoClicks=logoClicks.filter(t=>Date.now()-t<2000);
+  if(logoClicks.length>=5) openAdmin();
+};
+
+function openAdmin(){
+  if(Date.now()<state.admin.lockUntil){
+    document.getElementById("adminError").textContent="Locked. Wait.";
+    document.getElementById("adminModal").classList.remove("hidden");
+    return;
+  }
+  document.getElementById("adminModal").classList.remove("hidden");
+}
+
+function closeAdmin(){ document.getElementById("adminModal").classList.add("hidden"); }
+
+document.getElementById("adminLogin").onclick=async function(){
+  const pass=document.getElementById("adminPassword").value;
+  const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(pass)))).map(b=>b.toString(16).padStart(2,"0")).join("");
+  if(hash===state.admin.passwordHash){
+    state.admin.sessionActive=true;
+    state.admin.sessionExpiry=Date.now()+15*60*1000;
+    state.admin.failedAttempts=0;
+    saveState();
+    closeAdmin(); openAdminPanel();
+  }else{
+    state.admin.failedAttempts++;
+    if(state.admin.failedAttempts>=3){
+      state.admin.lockUntil=Date.now()+30000;
+      state.admin.failedAttempts=0;
+    }
+    saveState();
+    document.getElementById("adminError").textContent="Wrong password";
+  }
+};
+
+function openAdminPanel(){
+  if(!state.admin.sessionActive) return;
+  document.getElementById("adminPanel").classList.remove("hidden");
+  renderAdmin();
+}
+function logoutAdmin(){
+  state.admin.sessionActive=false;
+  saveState();
+  document.getElementById("adminPanel").classList.add("hidden");
+}
+
+function renderAdmin(){
+  const c=document.getElementById("adminContent");
+  c.innerHTML="";
+  state.apiKeys.forEach((k,i)=>{
+    const div=document.createElement("div");
+    div.innerHTML=`
+      <h3 class="font-bold">API ${i+1}</h3>
+      <input type="password" placeholder="API Key" value="${k}" class="w-full border p-2 mb-1 dark:bg-gray-700"/>
+      <input type="text" placeholder="Model" value="${state.models[i]}" class="w-full border p-2 mb-1 dark:bg-gray-700"/>
+      <label><input type="checkbox" ${state.apiEnabled[i]?"checked":""}/> Enabled</label>
+      <hr class="my-2"/>
+    `;
+    const inputs=div.querySelectorAll("input");
+    inputs[0].onchange=e=>{state.apiKeys[i]=e.target.value;saveState();}
+    inputs[1].onchange=e=>{state.models[i]=e.target.value;saveState();}
+    inputs[2].onchange=e=>{state.apiEnabled[i]=e.target.checked;saveState();}
+    c.appendChild(div);
+  });
+  const fusion=document.createElement("div");
+  fusion.innerHTML=`
+    <h3 class="font-bold mt-4">Fusion</h3>
+    <label><input type="checkbox" ${state.fusionEnabled?"checked":""}/> Enable Fusion</label>
+    <select class="border p-2 ml-2 dark:bg-gray-700">
+      <option value="smart" ${state.fusionStrategy==="smart"?"selected":""}>Smart Combine</option>
+      <option value="raw" ${state.fusionStrategy==="raw"?"selected":""}>Raw Merge</option>
+    </select>
+  `;
+  const fInputs=fusion.querySelectorAll("input,select");
+  fInputs[0].onchange=e=>{state.fusionEnabled=e.target.checked;saveState();}
+  fInputs[1].onchange=e=>{state.fusionStrategy=e.target.value;saveState();}
+  c.appendChild(fusion);
+}
+
+/* SIDEBAR */
+document.getElementById("openSidebar").onclick=()=>document.getElementById("sidebar").classList.remove("-translate-x-full");
+document.getElementById("closeSidebar").onclick=()=>document.getElementById("sidebar").classList.add("-translate-x-full");
+
+})();
+</script>
+</body>
+</html>
